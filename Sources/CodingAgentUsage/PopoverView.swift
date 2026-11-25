@@ -17,6 +17,8 @@ struct PopoverView: View {
                 ProviderSection(title: slot.account.title, snapshot: slot.snapshot,
                                 tick: store.tick)
             }
+            Divider().padding(.vertical, 12)
+            ProviderSection(title: "Google · agy", snapshot: store.agy, tick: store.tick)
             Divider().padding(.top, 12).padding(.bottom, 8)
             footer
         }
@@ -79,7 +81,7 @@ struct PopoverView: View {
 
     private var refreshedLabel: String {
         _ = store.tick
-        guard let at = ([store.claude.fetchedAt] + store.codex.map(\.snapshot.fetchedAt))
+        guard let at = ([store.claude.fetchedAt, store.agy.fetchedAt] + store.codex.map(\.snapshot.fetchedAt))
                 .compactMap({ $0 }).max() else {
             return store.isRefreshing ? "Refreshing…" : "Not yet loaded"
         }
@@ -140,6 +142,10 @@ private struct ProviderSection: View {
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            if let next = snapshot.nextRetryAt, let remaining = Fmt.countdown(to: next) {
+                Text("Retrying in \(remaining)")
+                    .font(.system(size: 9)).foregroundStyle(.tertiary)
             }
         }
     }

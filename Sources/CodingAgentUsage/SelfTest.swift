@@ -7,7 +7,8 @@ import Foundation
 /// a window should cost a request. None of that shows up in a screenshot, and
 /// all of it is a pure function of a date. Run with --selftest.
 enum SelfTest {
-    static func run() -> Never {
+    @MainActor
+    static func run() async -> Never {
         setvbuf(stdout, nil, _IOLBF, 0)
         var fails = 0
         func check(_ label: String, _ ok: Bool, _ detail: String = "") {
@@ -24,7 +25,7 @@ enum SelfTest {
         check("the routine cadence is quarter-hourly, not five-minutely",
               Schedule.routine == 900,
               "utilization percentages move over hours; \(Int(Schedule.routine))s")
-        check("that is at most 8 routine requests an hour for both providers",
+        check("that averages 8 routine requests an hour for both providers",
               2 * 3600 / Schedule.routine <= 8,
               "got \(Int(2 * 3600 / Schedule.routine))")
 
@@ -42,27 +43,6 @@ enum SelfTest {
               Schedule.nextRoutine(after: now, jitter: -99).timeIntervalSince(now) >= 720,
               "a jitter value out of range must not collapse the gap")
 
-        // --- opening the panel
-        //
-        // Looking at a usage meter is the thing you do often. It used to cost a
-        // request nearly every time, which made the panel its own worst enemy.
-        // Three minutes, not one: at exactly the old threshold this test passes
-        // either way and proves nothing. It has to sit between the two values.
-        check("opening the panel does not refetch numbers from three minutes ago",
-              !Schedule.shouldRefreshOnOpen(fetchedAt: now.addingTimeInterval(-180),
-                                            failures: 0, now: now),
-              "this was the main source of traffic")
-        check("but does when they are genuinely old",
-              Schedule.shouldRefreshOnOpen(fetchedAt: now.addingTimeInterval(-1200),
-                                           failures: 0, now: now))
-        check("and does when there are no numbers yet",
-              Schedule.shouldRefreshOnOpen(fetchedAt: nil, failures: 0, now: now))
-        check("opening the panel never jumps an active backoff",
-              !Schedule.shouldRefreshOnOpen(fetchedAt: now.addingTimeInterval(-9999),
-                                            failures: 1, now: now),
-              "jumping our own backoff because a window appeared is what turned "
-            + "one 429 into a run of them")
-
         // --- backing off
         check("the first failure waits a minute",
               Schedule.backoff(failures: 1, retryAfter: nil) == 60)
@@ -77,19 +57,6 @@ enum SelfTest {
         check("an unusable one is ignored",
               Schedule.backoff(failures: 1, retryAfter: 0) == 60,
               "this endpoint answers 429 with retry-after: 0, which is not a hint")
-
-        // --- the refresh button
-        check("the button acts when it has not just acted",
-              Schedule.manualCooldownRemaining(lastManual: now.addingTimeInterval(-60),
-                                               now: now) == 0)
-        check("a second press inside the cooldown reports how long is left",
-              Schedule.manualCooldownRemaining(lastManual: now.addingTimeInterval(-4),
-                                               now: now) == 6,
-              "a button with no visible consequence reads as broken, which is "
-            + "exactly how this one read")
-        check("the cooldown is short enough to not feel broken",
-              Schedule.manualCooldown <= 10,
-              "got \(Int(Schedule.manualCooldown))s")
 
         // --- more than one Codex login
         //
@@ -138,8 +105,11 @@ enum SelfTest {
         check("garbage is not an email", CodexAccount.email(inIDToken: "nope") == nil)
 
         check("the status bar shows one part per login",
-              UsageStore.label([("C", 12), ("X", 40.4), ("Xp", nil)]) == "C 12%  X 40%  Xp –",
+              UsageStore.label([("C", 12), ("X", 40.4), ("Xp", nil)]) == "C12 X40 Xp–",
               "got '\(UsageStore.label([("C", 12), ("X", 40.4), ("Xp", nil)]))'")
+
+        fails += await ReliabilityTests.run()
+        fails += await AgyTests.run()
 
         print(fails == 0 ? "\nALL PASS" : "\n\(fails) FAILURE(S)")
         exit(fails == 0 ? 0 : 1)

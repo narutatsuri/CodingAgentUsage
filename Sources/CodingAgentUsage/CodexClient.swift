@@ -97,6 +97,7 @@ enum CodexClient {
                 throw UsageError.message("Token expired — run `\(account.refreshCommand)` once to refresh it.")
             }
             if code == 429 {
+                snap.isRateLimited = true
                 snap.retryAfter = HTTPHint.retryAfter(http)
                 throw UsageError.message("Rate limited — backing off.")
             }

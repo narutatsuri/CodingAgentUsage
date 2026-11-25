@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// One usage window, normalized across providers.
-struct Meter: Identifiable {
+struct Meter: Identifiable, Codable {
     let id: String
     let label: String
     /// 0...100
@@ -47,7 +47,7 @@ enum Severity {
     }
 }
 
-struct ProviderSnapshot {
+struct ProviderSnapshot: Codable {
     var meters: [Meter] = []
     var plan: String?
     /// Which login this is — the account's email — when a provider can have
@@ -61,6 +61,8 @@ struct ProviderSnapshot {
     var isStale = false
     /// Server-supplied backoff hint, when it supplies a usable one.
     var retryAfter: TimeInterval?
+    var isRateLimited = false
+    var nextRetryAt: Date?
 
     /// The window closest to its ceiling — what the menu bar should surface.
     var headline: Meter? {
@@ -71,10 +73,18 @@ struct ProviderSnapshot {
 enum HTTPHint {
     /// The usage endpoint answers 429 with `retry-after: 0`, which is not a usable
     /// hint. Treat non-positive values as absent and let our own backoff decide.
-    static func retryAfter(_ response: HTTPURLResponse?) -> TimeInterval? {
-        guard let raw = response?.value(forHTTPHeaderField: "Retry-After"),
-              let seconds = TimeInterval(raw), seconds > 0 else { return nil }
-        return seconds
+    static func retryAfter(_ response: HTTPURLResponse?, now: Date = Date()) -> TimeInterval? {
+        guard let raw = response?.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        if let seconds = TimeInterval(raw) {
+            return seconds.isFinite && seconds > 0 ? seconds : nil
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let date = formatter.date(from: raw), date > now else { return nil }
+        return date.timeIntervalSince(now)
     }
 }
 

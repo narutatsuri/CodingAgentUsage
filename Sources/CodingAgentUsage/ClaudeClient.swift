@@ -4,51 +4,29 @@ import Foundation
 /// calls the endpoint that backs `/usage`.
 enum ClaudeClient {
     static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
-    static let keychainService = "Claude Code-credentials"
-
-    /// Shell out to /usr/bin/security rather than SecItemCopyMatching: the keychain
-    /// ACL is keyed to the requesting binary, and `security` is a stable system path,
-    /// so the one-time "Always Allow" survives every rebuild of this app.
-    static func accessToken() throws -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-generic-password", "-s", keychainService, "-w"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = Pipe()
-        try p.run()
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-
-        guard p.terminationStatus == 0, !data.isEmpty else {
-            throw UsageError.message("Keychain access denied — approve the prompt, or log in with `claude`.")
-        }
-        guard
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let oauth = (root["claudeAiOauth"] as? [String: Any]) ?? root as [String: Any]?,
-            let token = oauth["accessToken"] as? String
-        else {
-            throw UsageError.message("Unexpected credential format.")
-        }
-        return token
-    }
-
-    static func fetch() async -> ProviderSnapshot {
+    static func fetch(auth: ClaudeAuth = ClaudeAuth(),
+                      send: (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }) async -> ProviderSnapshot {
         var snap = ProviderSnapshot()
         do {
-            let token = try accessToken()
+            let token = try await auth.token()
             var req = URLRequest(url: usageURL)
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
             req.timeoutInterval = 15
 
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            var (data, resp) = try await send(req)
+            if (resp as? HTTPURLResponse)?.statusCode == 401 {
+                let renewed = try await auth.token(rejected: token)
+                req.setValue("Bearer \(renewed)", forHTTPHeaderField: "Authorization")
+                (data, resp) = try await send(req)
+            }
             let http = resp as? HTTPURLResponse
             let code = http?.statusCode ?? 0
             if code == 401 {
-                throw UsageError.message("Token expired — run `claude` once to refresh it.")
+                throw UsageError.message("Claude login was rejected — run `claude auth login`.")
             }
             if code == 429 {
+                snap.isRateLimited = true
                 snap.retryAfter = HTTPHint.retryAfter(http)
                 throw UsageError.message("Rate limited — backing off.")
             }
@@ -67,6 +45,8 @@ enum ClaudeClient {
             }
         } catch let e as UsageError {
             snap.error = e.text
+            snap.retryAfter = e.retryAfter ?? snap.retryAfter
+            snap.isRateLimited = e.isRateLimited || snap.isRateLimited
         } catch {
             snap.error = error.localizedDescription
         }
@@ -119,5 +99,7 @@ enum ClaudeClient {
 
 struct UsageError: Error {
     let text: String
+    var retryAfter: TimeInterval?
+    var isRateLimited = false
     static func message(_ s: String) -> UsageError { UsageError(text: s) }
 }
