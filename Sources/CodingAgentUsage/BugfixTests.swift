@@ -47,6 +47,28 @@ enum BugfixTests {
                   !text.contains("refreshing") && text.contains("Could not lock"), text)
         }
 
+        // --- agy: a background helper holding stdout cannot hang polling
+        do {
+            let began = Date()
+            let result = try await AgyClient.run(URL(fileURLWithPath: "/bin/sh"),
+                                                 arguments: ["-c", "sleep 30 & echo $!; echo '{}'"],
+                                                 timeout: 5, drainGrace: 1)
+            let elapsed = Date().timeIntervalSince(began)
+            let lines = String(decoding: result.output, as: UTF8.self).split(separator: "\n")
+            if let pid = lines.first.flatMap({ Int32($0) }) { kill(pid, SIGKILL) }
+            check("a helper holding agy's stdout does not block the result past the deadline",
+                  elapsed < 4 && lines.last == "{}" && result.status == 0 && !result.timedOut,
+                  String(format: "returned after %.1fs", elapsed))
+        } catch { check("a helper holding agy's stdout does not block the result past the deadline", false, "\(error)") }
+        do {
+            let began = Date()
+            let result = try await AgyClient.run(URL(fileURLWithPath: "/bin/sh"),
+                                                 arguments: ["-c", "sleep 30"], timeout: 1, drainGrace: 1)
+            let elapsed = Date().timeIntervalSince(began)
+            check("a stuck agy is stopped at its deadline and reported as timed out",
+                  result.timedOut && elapsed < 5, String(format: "returned after %.1fs", elapsed))
+        } catch { check("a stuck agy is stopped at its deadline and reported as timed out", false, "\(error)") }
+
         return failures
     }
 }

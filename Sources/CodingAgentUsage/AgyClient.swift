@@ -105,36 +105,68 @@ enum AgyClient {
         guard let executable = executable() else {
             throw UsageError.message("Install and sign in with `agy` to read Gemini usage.")
         }
-        // Process and pipe reads stay off the main actor. Drain output while the
-        // child runs, discard stderr, and give startup/auth a bounded 30 seconds.
-        return try await Task.detached {
-            let process = Process()
-            process.executableURL = executable
-            process.arguments = ["-p", "/usage", "--output-format", "json"]
-            process.currentDirectoryURL = FileManager.default.temporaryDirectory
-            process.standardInput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            try process.run()
-            let finished = DispatchSemaphore(value: 0)
-            let timeout = DispatchWorkItem {
-                if finished.wait(timeout: .now() + 30) == .timedOut, process.isRunning {
-                    process.terminate()
-                    // A stuck CLI must not strand the scheduler or its pipe reader.
-                    if finished.wait(timeout: .now() + 2) == .timedOut, process.isRunning {
-                        kill(process.processIdentifier, SIGKILL)
-                    }
-                }
-            }
-            DispatchQueue.global(qos: .utility).async(execute: timeout)
-            let began = Date()
-            let output = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            finished.signal()
-            timeout.cancel()
-            return CommandResult(output: output, status: process.terminationStatus,
-                                 timedOut: Date().timeIntervalSince(began) >= 30 && process.terminationReason == .uncaughtSignal)
+        return try await run(executable, arguments: ["-p", "/usage", "--output-format", "json"])
+    }
+
+    /// Runs a command with a hard deadline on everything, including the read.
+    ///
+    /// Reading stdout to EOF is not enough: EOF only arrives once every holder
+    /// of the pipe closes it, and a helper the CLI leaves running in the
+    /// background inherits it. So output is collected asynchronously, the
+    /// process gets `timeout` to exit, and after it exits the remaining output
+    /// gets `drainGrace` — then we stop waiting whoever still holds the pipe.
+    static func run(_ executable: URL, arguments: [String], timeout: TimeInterval = 30,
+                    drainGrace: TimeInterval = 2) async throws -> CommandResult {
+        // Blocking waits stay off the main actor, on a detached task.
+        try await Task.detached {
+            try runBlocking(executable, arguments: arguments, timeout: timeout, drainGrace: drainGrace)
         }.value
     }
+
+    private static func runBlocking(_ executable: URL, arguments: [String], timeout: TimeInterval,
+                                    drainGrace: TimeInterval) throws -> CommandResult {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        let output = OutputCollector()
+        let reader = pipe.fileHandleForReading
+        reader.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; output.finish() }
+            else { output.append(chunk) }
+        }
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        do { try process.run() } catch {
+            reader.readabilityHandler = nil
+            throw error
+        }
+        var timedOut = false
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            process.terminate()
+            if exited.wait(timeout: .now() + 2) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 2)
+            }
+        }
+        _ = output.done.wait(timeout: .now() + drainGrace)
+        reader.readabilityHandler = nil
+        return CommandResult(output: output.data, status: process.isRunning ? -1 : process.terminationStatus,
+                             timedOut: timedOut)
+    }
+}
+
+private final class OutputCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    let done = DispatchSemaphore(value: 0)
+    func append(_ chunk: Data) { lock.lock(); buffer.append(chunk); lock.unlock() }
+    func finish() { done.signal() }
+    var data: Data { lock.lock(); defer { lock.unlock() }; return buffer }
 }
