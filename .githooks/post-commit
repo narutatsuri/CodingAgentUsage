@@ -2,11 +2,16 @@
 # Push every commit, with its annotated tags, so nothing stays only on this Mac.
 # Runs in the background so committing never waits on the network. Enabled by
 #   git config core.hooksPath .githooks
+# Retries a few times: a push started by hand at the same moment makes one of
+# the two fail, and that is not a reason to leave the commit unpushed.
 branch=$(git symbolic-ref --short -q HEAD) || exit 0
 gitdir=$(git rev-parse --absolute-git-dir)
 (
-  if ! git push -q --follow-tags origin "$branch" >/dev/null 2>&1; then
-    echo "$(date '+%F %T') push of $branch failed; run: git push --follow-tags" >> "$gitdir/push-failures.log"
-  fi
+  for wait in 2 5 15 0; do
+    git push -q --follow-tags origin "$branch" >/dev/null 2>&1 && exit 0
+    [ "$(git rev-parse "$branch")" = "$(git rev-parse -q --verify "origin/$branch")" ] && exit 0
+    [ "$wait" -gt 0 ] && sleep "$wait"
+  done
+  echo "$(date '+%F %T') push of $branch failed after retries; run: git push --follow-tags" >> "$gitdir/push-failures.log"
 ) &
 exit 0
