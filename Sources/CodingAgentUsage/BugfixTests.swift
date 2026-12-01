@@ -69,6 +69,19 @@ enum BugfixTests {
                   result.timedOut && elapsed < 5, String(format: "returned after %.1fs", elapsed))
         } catch { check("a stuck agy is stopped at its deadline and reported as timed out", false, "\(error)") }
 
+        // --- non-ASCII credentials come back from `security -w` as hex
+        let accented = try! JSONSerialization.data(withJSONObject: [
+            "claudeAiOauth": ["accessToken": "tok-é", "refreshToken": "r"], "account": ["name": "Zoë 日本"]
+        ])
+        let hexOutput = Data((accented.map { String(format: "%02x", $0) }.joined() + "\n").utf8)
+        let fromHex = ClaudeKeychain.password(fromSecurityOutput: hexOutput)
+        check("a credential printed as hex (non-ASCII bytes) is read back byte-exact",
+              fromHex == accented && (try? ClaudeCredentials(data: fromHex))?.accessToken == "tok-é")
+        let plain = Data(#"{"claudeAiOauth":{"accessToken":"abc123"}}"#.utf8) + Data("\n".utf8)
+        check("a plain-text credential is passed through unchanged",
+              ClaudeKeychain.password(fromSecurityOutput: plain) == plain
+              && (try? ClaudeCredentials(data: ClaudeKeychain.password(fromSecurityOutput: plain)))?.accessToken == "abc123")
+
         return failures
     }
 }

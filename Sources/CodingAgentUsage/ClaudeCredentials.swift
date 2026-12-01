@@ -73,7 +73,32 @@ enum ClaudeKeychain {
 
     static func read() throws -> ClaudeCredentials {
         let data = try run(["find-generic-password", "-s", service, "-a", NSUserName(), "-w"])
-        return try ClaudeCredentials(data: data)
+        return try ClaudeCredentials(data: password(fromSecurityOutput: data))
+    }
+
+    /// `security find-generic-password -w` prints the value as bare hex when it
+    /// holds any non-printable or non-ASCII byte. JSONSerialization writes
+    /// non-ASCII as raw UTF-8, so a credential with e.g. an accented name comes
+    /// back as hex. A JSON object never consists only of hex digits.
+    static func password(fromSecurityOutput output: Data) -> Data {
+        var bytes = output[...]
+        while let last = bytes.last, last == 0x0A || last == 0x0D { bytes = bytes.dropLast() }
+        func nibble(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 0x30...0x39: return c - 0x30
+            case 0x61...0x66: return c - 0x61 + 10
+            case 0x41...0x46: return c - 0x41 + 10
+            default: return nil
+            }
+        }
+        guard !bytes.isEmpty, bytes.count % 2 == 0, bytes.allSatisfy({ nibble($0) != nil }) else { return output }
+        var decoded = Data(capacity: bytes.count / 2)
+        var index = bytes.startIndex
+        while index < bytes.endIndex {
+            decoded.append(nibble(bytes[index])! << 4 | nibble(bytes[index + 1])!)
+            index += 2
+        }
+        return decoded
     }
 
     static func write(_ credentials: ClaudeCredentials) throws {
