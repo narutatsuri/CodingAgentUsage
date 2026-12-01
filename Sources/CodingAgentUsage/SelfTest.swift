@@ -110,6 +110,7 @@ enum SelfTest {
 
         fails += await ReliabilityTests.run()
         fails += await AgyTests.run()
+        fails += await BugfixTests.run()
 
         print(fails == 0 ? "\nALL PASS" : "\n\(fails) FAILURE(S)")
         exit(fails == 0 ? 0 : 1)

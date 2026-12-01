@@ -55,8 +55,12 @@ enum ClaudeClient {
 
     /// `limits[]` is the general form — it carries per-model weekly windows that the
     /// flat five_hour/seven_day fields don't. Fall back to the flat fields if absent.
-    private static func parseMeters(_ json: [String: Any]) -> [Meter] {
+    static func parseMeters(_ json: [String: Any]) -> [Meter] {
         if let limits = json["limits"] as? [[String: Any]], !limits.isEmpty {
+            // SwiftUI's ForEach needs unique ids. Two scoped limits can share a
+            // label (no display_name), so later repeats get an ordinal suffix:
+            // the first keeps the plain id, and ids stay stable across polls.
+            var seen: [String: Int] = [:]
             return limits.compactMap { l in
                 guard let pct = l["percent"] as? Double else { return nil }
                 let kind = l["kind"] as? String ?? "limit"
@@ -69,8 +73,11 @@ enum ClaudeClient {
                     label = "Weekly · \(model ?? "scoped")"
                 default: label = kind.replacingOccurrences(of: "_", with: " ").capitalized
                 }
+                let base = "claude.\(kind).\(label)"
+                seen[base, default: 0] += 1
+                let count = seen[base]!
                 return Meter(
-                    id: "claude.\(kind).\(label)",
+                    id: count == 1 ? base : "\(base).\(count)",
                     label: label,
                     percent: pct,
                     resetsAt: date(l["resets_at"]),
