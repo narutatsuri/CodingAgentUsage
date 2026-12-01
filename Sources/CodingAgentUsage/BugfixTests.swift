@@ -23,6 +23,30 @@ enum BugfixTests {
         check("unnamed scoped limits get distinct meter ids", Set(ids).count == ids.count, "got \(ids)")
         check("meter ids are stable between polls", ClaudeClient.parseMeters(scoped).map(\.id) == ids)
 
+        // --- a missing ~/.claude is not "Claude is refreshing"
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("cau-bugfix-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let missing = scratch.appendingPathComponent("home/.claude")
+        do {
+            let lock = try ClaudeRefreshLock(directory: missing)
+            check("refresh lock works when the Claude directory does not exist yet", lock.isOwned)
+            lock.release()
+        } catch {
+            check("refresh lock works when the Claude directory does not exist yet", false,
+                  (error as? UsageError)?.text ?? "\(error)")
+        }
+        let blocked = scratch.appendingPathComponent("file")
+        FileManager.default.createFile(atPath: blocked.path, contents: Data())
+        do {
+            _ = try ClaudeRefreshLock(directory: blocked.appendingPathComponent(".claude"))
+            check("an unusable lock path reports a real error, not a pending refresh", false)
+        } catch {
+            let text = (error as? UsageError)?.text ?? ""
+            check("an unusable lock path reports a real error, not a pending refresh",
+                  !text.contains("refreshing") && text.contains("Could not lock"), text)
+        }
+
         return failures
     }
 }

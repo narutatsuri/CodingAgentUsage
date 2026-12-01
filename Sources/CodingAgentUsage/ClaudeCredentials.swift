@@ -126,9 +126,23 @@ final class ClaudeRefreshLock {
         let directory = directory.resolvingSymlinksInPath()
         let paths = [directory.appendingPathComponent(".oauth_refresh.lock").path, directory.path + ".lock"]
         for path in paths {
-            guard Self.acquire(path) else {
+            var acquired = Self.acquire(path)
+            if !acquired && errno == ENOENT {
+                // No ~/.claude yet (e.g. Claude Code keeps its config elsewhere).
+                // That is not a refresh in progress: create the parent like the
+                // CLI would, then try once more.
+                let parent = (path as NSString).deletingLastPathComponent
+                try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true,
+                                                         attributes: [.posixPermissions: 0o700])
+                acquired = Self.acquire(path)
+            }
+            guard acquired else {
+                let reason = errno
                 release()
-                throw UsageError.message("Claude is refreshing its login — will retry automatically.")
+                if reason == EEXIST {
+                    throw UsageError.message("Claude is refreshing its login — will retry automatically.")
+                }
+                throw UsageError.message("Could not lock Claude login for refresh (\(String(cString: strerror(reason)))).")
             }
             let descriptor = open(path, O_RDONLY)
             guard descriptor >= 0 else {
@@ -148,6 +162,7 @@ final class ClaudeRefreshLock {
         timer.resume()
     }
 
+    /// On failure errno says why: EEXIST means another process holds the lock.
     private static func acquire(_ path: String) -> Bool {
         if mkdir(path, 0o700) == 0 { return true }
         guard errno == EEXIST else { return false }
@@ -161,7 +176,7 @@ final class ClaudeRefreshLock {
               first.st_ino == latest.st_ino && first.st_dev == latest.st_dev,
               first.st_mtimespec.tv_sec == latest.st_mtimespec.tv_sec,
               first.st_mtimespec.tv_nsec == latest.st_mtimespec.tv_nsec,
-              rmdir(path) == 0 else { return false }
+              rmdir(path) == 0 else { errno = EEXIST; return false }
         return mkdir(path, 0o700) == 0
     }
 
