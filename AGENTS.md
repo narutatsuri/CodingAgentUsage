@@ -4,8 +4,8 @@ These instructions are for any coding agent (Claude Code, Codex, Gemini CLI, …
 changing this app. `CLAUDE.md` and `GEMINI.md` are symlinks to this file.
 
 `~/Developer/CodingAgentUsage` is the only working copy, and it is a git repo whose
-`origin` is https://github.com/narutatsuri/CodingAgentUsage (public). There is no mirror
-to sync any more: `~/Developer/apps` is retired. Every change made here must
+`origin` is https://github.com/narutatsuri/CodingAgentUsage (public). There is no other copy
+to sync (the old `apps` mirror is gone). Every change made here must
 end up committed **and pushed** to that repo.
 
 ## Every change
