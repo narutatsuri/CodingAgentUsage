@@ -54,4 +54,5 @@ tooling commit):
 - The repo is public: never commit credentials, tokens, personal notes or
   downloaded models.
 - The history of these conventions, and the gotchas behind them, is in
-  `HANDOFF.md` of https://github.com/narutatsuri/apps (archived).
+  `~/Developer/apps/HANDOFF.md` (the retired mirror, now a private archive).
+  Read it there; do not edit or sync that folder.
