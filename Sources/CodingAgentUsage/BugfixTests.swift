@@ -170,6 +170,73 @@ enum BugfixTests {
                   try argvWrites == 0 && ClaudeKeychain.read(service: service, run: fakeSecurity).accessToken == "tok-small")
         } catch { check("a credential that fits one line still stays out of process arguments", false, "\(error)") }
 
+        // --- once the token endpoint has rotated the pair, it is never dropped
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let lockDir = scratch.appendingPathComponent("claude-locks")
+        try? FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+        let expired = try! ClaudeCredentials(data: JSONSerialization.data(withJSONObject: ["claudeAiOauth": [
+            "accessToken": "old-access", "refreshToken": "old-refresh",
+            "expiresAt": (now.timeIntervalSince1970 - 1) * 1000, "keep": "me"]]))
+        let rotated = Data(#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":28800}"#.utf8)
+        let ok = HTTPURLResponse(url: ClaudeClient.usageURL, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        var kc = expired, refreshes = 0, writeFailures = 0, readFailures = 0
+        var onSend: () -> Void = {}
+        func rotationAuth() -> ClaudeAuth {
+            ClaudeAuth(read: {
+                if readFailures > 0 { readFailures -= 1; throw UsageError.message("keychain busy") }
+                return kc
+            }, write: {
+                if writeFailures > 0 { writeFailures -= 1; throw UsageError.message("keychain busy") }
+                kc = $0
+            }, lock: { try ClaudeRefreshLock(directory: lockDir) },
+            send: { _ in refreshes += 1; onSend(); return (rotated, ok) },
+            now: { now }, pending: ClaudePendingLogin(), retryDelay: 0)
+        }
+
+        onSend = { rmdir(lockDir.appendingPathComponent(".oauth_refresh.lock").path) }
+        let lostLock = try? await rotationAuth().token()
+        check("a rotated pair is saved even if the refresh lock was lost meanwhile",
+              lostLock == "new-access" && kc.refreshToken == "new-refresh" && kc.oauth["keep"] as? String == "me")
+        onSend = {}
+
+        kc = expired; writeFailures = 2
+        let retried = try? await rotationAuth().token()
+        check("a failed Keychain write after rotation is retried until it saves",
+              retried == "new-access" && kc.refreshToken == "new-refresh" && writeFailures == 0)
+
+        kc = expired
+        onSend = { readFailures = 1 }
+        let unread = try? await rotationAuth().token()
+        check("a failed read-back after rotation does not discard the new pair",
+              unread == "new-access" && kc.refreshToken == "new-refresh")
+        onSend = {}
+
+        kc = expired; writeFailures = 1_000; refreshes = 0
+        let held = rotationAuth()
+        let first = try? await held.token()
+        check("if the pair cannot be saved it is kept in memory and a warning is shown",
+              first == "new-access" && kc.refreshToken == "old-refresh" && held.pending.warning != nil)
+        let again = try? await held.token()
+        check("the kept pair is reused without spending the dead refresh token",
+              again == "new-access" && refreshes == 1)
+        writeFailures = 0
+        _ = try? await held.token()
+        check("the kept pair is saved as soon as the Keychain accepts it",
+              kc.refreshToken == "new-refresh" && held.pending.warning == nil)
+        kc = expired; writeFailures = 1_000
+        let shown = await ClaudeClient.fetch(auth: rotationAuth(), send: { _ in
+            (Data(#"{"five_hour":{"utilization":3}}"#.utf8), ok)
+        })
+        check("an unsaved renewed login is reported in the Claude section",
+              shown.error == nil && shown.note?.contains("not saved to Keychain") == true, shown.note ?? "no note")
+
+        kc = expired; writeFailures = 1_000
+        let superseded = rotationAuth()
+        _ = try? await superseded.token()
+        kc = try! ClaudeCredentials(data: Data(#"{"claudeAiOauth":{"accessToken":"fresh-login","refreshToken":"fresh-refresh","expiresAt":9999999999999}}"#.utf8))
+        let afterLogin = try? await superseded.token()
+        check("a new login replaces a pair kept in memory", afterLogin == "fresh-login" && superseded.pending.warning == nil)
+
         return failures
     }
 }

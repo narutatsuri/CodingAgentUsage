@@ -37,10 +37,12 @@ enum ClaudeClient {
 
             snap.meters = parseMeters(json)
             snap.fetchedAt = Date()
+            // A renewed login that only this app holds must not go unnoticed.
+            if let warning = auth.pending.warning { snap.note = warning }
 
             if let extra = json["extra_usage"] as? [String: Any],
                extra["is_enabled"] as? Bool == true,
-               let util = extra["utilization"] as? Double {
+               let util = extra["utilization"] as? Double, snap.note == nil {
                 snap.note = "Extra usage \(Fmt.pct(util))"
             }
         } catch let e as UsageError {

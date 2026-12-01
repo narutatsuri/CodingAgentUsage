@@ -257,26 +257,83 @@ final class ClaudeRefreshLock {
     deinit { release() }
 }
 
+/// A rotated pair that could not be saved yet. Once the token endpoint has
+/// answered, the refresh token in the Keychain is spent, so the new pair must not
+/// be dropped: it is kept here, used, and saved again on every later call for as
+/// long as the Keychain still holds the pair it replaced.
+final class ClaudePendingLogin {
+    static let shared = ClaudePendingLogin()
+    private let lock = NSLock()
+    private var kept: ClaudeCredentials?
+    private var replaced: (access: String, refresh: String?)?
+
+    func keep(_ credentials: ClaudeCredentials, replacing old: ClaudeCredentials) {
+        lock.lock(); defer { lock.unlock() }
+        kept = credentials
+        replaced = (old.accessToken, old.refreshToken)
+    }
+
+    func clear() {
+        lock.lock(); defer { lock.unlock() }
+        kept = nil
+        replaced = nil
+    }
+
+    /// The kept pair, if `stored` is still the pair it replaced. Anything else
+    /// in the Keychain (a new login, Claude Code's own refresh) wins.
+    func credentials(over stored: ClaudeCredentials) -> ClaudeCredentials? {
+        lock.lock(); defer { lock.unlock() }
+        guard let kept, let replaced else { return nil }
+        guard replaced.access == stored.accessToken, replaced.refresh == stored.refreshToken else {
+            self.kept = nil
+            self.replaced = nil
+            return nil
+        }
+        return kept
+    }
+
+    var warning: String? {
+        lock.lock(); defer { lock.unlock() }
+        return kept == nil ? nil
+            : "Renewed Claude login not saved to Keychain yet — retrying. If Claude Code asks you to log in, run `claude auth login`."
+    }
+}
+
 /// Dependencies are injected for expiry/401/rotation tests; production never
-/// logs tokens or stores them anywhere outside Claude's existing Keychain item.
+/// logs tokens or stores them anywhere outside Claude's existing Keychain item
+/// (a rotated pair that could not be saved is held in memory until it is).
 struct ClaudeAuth {
     var read: () throws -> ClaudeCredentials = { try ClaudeKeychain.read() }
     var write: (ClaudeCredentials) throws -> Void = { try ClaudeKeychain.write($0) }
     var lock: () throws -> ClaudeRefreshLock = { try ClaudeRefreshLock() }
     var send: (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }
     var now: () -> Date = Date.init
+    var pending = ClaudePendingLogin.shared
+    var saveAttempts = 3
+    var retryDelay: UInt64 = 300_000_000
 
     func token(rejected: String? = nil) async throws -> String {
-        let initial = try read()
+        var initial = try read()
+        if let kept = pending.credentials(over: initial) {
+            // Save it under the refresh lock, and only over the pair it replaced.
+            if let held = try? lock() {
+                if let again = try? read(), pending.credentials(over: again) != nil,
+                   (try? write(kept)) != nil { pending.clear() }
+                held.release()
+            }
+            initial = kept
+        }
         let force = rejected == initial.accessToken
         if !force && !initial.needsRefresh(at: now()) { return initial.accessToken }
         let lock = try lock()
         defer { lock.release() }
-        let current = try read()
+        let stored = try read()
+        let current = pending.credentials(over: stored) ?? stored
         if current.accessToken != initial.accessToken { return current.accessToken }
         if !force && !current.needsRefresh(at: now()) { return current.accessToken }
+        let data: Data, renewed: ClaudeCredentials
         do {
-            let (data, response) = try await send(current.refreshRequest())
+            let (body, response) = try await send(current.refreshRequest())
             let http = response as? HTTPURLResponse
             guard http?.statusCode == 200 else {
                 if http?.statusCode == 429 {
@@ -288,22 +345,33 @@ struct ClaudeAuth {
                 }
                 throw UsageError.message("Claude login refresh failed (HTTP \(http?.statusCode ?? 0)).")
             }
-            guard lock.isOwned else {
-                throw UsageError.message("Claude login changed during refresh — will retry automatically.")
-            }
-            let latest = try read()
-            // A concurrent login must win; merge into the latest metadata only
-            // while this is still the credential we refreshed.
-            guard latest.accessToken == current.accessToken,
-                  latest.refreshToken == current.refreshToken else { return latest.accessToken }
-            let renewed = try latest.renewed(with: data, at: now())
-            try write(renewed)
-            return renewed.accessToken
+            data = body
+            renewed = try current.renewed(with: data, at: now())
         } catch {
-            if let latest = try? read(), latest.accessToken != current.accessToken {
+            if let latest = try? read(), latest.accessToken != stored.accessToken {
                 return latest.accessToken
             }
             throw error
         }
+        // The server has rotated the refresh token: the pair in the Keychain is
+        // spent. Save the new one even if our lock was lost, retrying a failed
+        // write; only a pair someone else has written since takes precedence.
+        for attempt in 0..<max(saveAttempts, 1) {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: retryDelay) }
+            guard let latest = try? read() else { continue }
+            if latest.accessToken != stored.accessToken || latest.refreshToken != stored.refreshToken {
+                pending.clear()
+                return latest.accessToken
+            }
+            // Merge into the latest metadata unless we are building on a kept pair.
+            let merged = current.accessToken == stored.accessToken
+                ? (try? latest.renewed(with: data, at: now())) ?? renewed : renewed
+            if (try? write(merged)) != nil {
+                pending.clear()
+                return merged.accessToken
+            }
+        }
+        pending.keep(renewed, replacing: stored)
+        return renewed.accessToken
     }
 }
