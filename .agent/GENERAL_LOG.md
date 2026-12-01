@@ -2,6 +2,18 @@
 
 Newest first; detailed commands and evidence live in DETAILED_LOGS.
 
+## 2026-12-01 — Six reliability fixes (1.3.2)
+
+Fixed: Claude credentials over one `security -i` line (~2 KB of JSON) were saved
+truncated (now stdin when it fits, else argv like Claude Code; byte-exact
+read-back check); a token pair rotated by the server could be dropped (now
+retried, held in memory and flagged when unsaved); agy helpers holding stdout
+hung polling (deadline-bounded async read); missing ~/.claude looked like a
+refresh in progress forever; hex `security -w` output for non-ASCII credentials;
+duplicate Claude meter ids. Each fix has selftests that fail when reverted.
+In-process SecItemUpdate was rejected: it re-partitions Claude Code's item away
+from /usr/bin/security. Keychain tests use a modelled `security`, not real items.
+
 ## 2026-11-24 — Gemini quotas only in the Google section
 
 The Google section and its `G` value use only Gemini model groups from `agy`.

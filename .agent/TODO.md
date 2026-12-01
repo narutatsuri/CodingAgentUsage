@@ -9,6 +9,14 @@
   live renewal succeeded, but a multi-day soak has not been performed.
 - Recheck refresh protocol and lock compatibility after major Claude Code upgrades.
 - Codex token renewal remains delegated to its CLI; outside this Claude expiry fix.
+- Credentials too long for one `security -i` line are written via argv (as Claude
+  Code does); revisit if an argv-free path through /usr/bin/security appears.
+- build.sh signs ad-hoc (`--sign -`) while AGENTS.md says the fixed "VoiceBridge
+  Local Signing" identity; reconcile.
+
+## Completed — 2026-12-01
+
+- Six verified bugs fixed with revert-checked selftests; released as 1.3.2.
 
 ## Completed — 2026-10-27
 
