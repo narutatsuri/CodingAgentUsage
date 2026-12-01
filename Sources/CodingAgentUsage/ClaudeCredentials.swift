@@ -70,10 +70,52 @@ struct ClaudeCredentials {
 
 enum ClaudeKeychain {
     static let service = "Claude Code-credentials"
+    /// Runs /usr/bin/security with these arguments and optional stdin.
+    typealias Runner = (_ arguments: [String], _ input: String?) throws -> Data
+    /// `security -i` reads commands with fgets into a 4096-byte buffer: a line of
+    /// 4095 bytes or more (newline included) is cut and run as several commands.
+    static let interactiveLineLimit = 4095
 
-    static func read() throws -> ClaudeCredentials {
-        let data = try run(["find-generic-password", "-s", service, "-a", NSUserName(), "-w"])
-        return try ClaudeCredentials(data: password(fromSecurityOutput: data))
+    static func read(service: String = service, run: Runner = runSecurity) throws -> ClaudeCredentials {
+        try ClaudeCredentials(data: readData(service: service, run: run))
+    }
+
+    static func readData(service: String = service, run: Runner = runSecurity) throws -> Data {
+        password(fromSecurityOutput: try run(["find-generic-password", "-s", service, "-a", NSUserName(), "-w"], nil))
+    }
+
+    /// The write always goes through /usr/bin/security, never the Security
+    /// framework in-process: Claude Code creates this item with security, whose
+    /// ACL trusts only /usr/bin/security under partition "apple-tool:". An
+    /// in-process SecItemUpdate succeeds silently but re-partitions the item to
+    /// this app's code hash, after which `security` (and so Claude Code) can no
+    /// longer read it without a Keychain prompt.
+    ///
+    /// security's interactive stdin keeps the secret out of process arguments;
+    /// hex avoids its command parser's quoting rules for JSON. A credential
+    /// too long for one stdin line (Claude Code keeps MCP OAuth tokens in the
+    /// same item) falls back to arguments, as Claude Code itself does. Any
+    /// process of this user could already read the item through security.
+    static func writeInvocation(for data: Data, service: String = service,
+                                account: String = NSUserName()) -> (arguments: [String], input: String?) {
+        let hex = data.map { String(format: "%02x", $0) }.joined()
+        func quoted(_ s: String) -> String {
+            "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        let line = "add-generic-password -U -s \(quoted(service)) -a \(quoted(account)) -X \(hex)\n"
+        if line.utf8.count < interactiveLineLimit { return (["-i"], line) }
+        return (["add-generic-password", "-U", "-s", service, "-a", account, "-X", hex], nil)
+    }
+
+    static func write(_ credentials: ClaudeCredentials, service: String = service, run: Runner = runSecurity) throws {
+        let data = try JSONSerialization.data(withJSONObject: credentials.root)
+        let invocation = writeInvocation(for: data, service: service)
+        _ = try run(invocation.arguments, invocation.input)
+        // security -i can exit successfully even if its command failed, so
+        // compare every byte that is now stored.
+        guard try readData(service: service, run: run) == data else {
+            throw UsageError.message("Could not save refreshed Claude login to Keychain.")
+        }
     }
 
     /// `security find-generic-password -w` prints the value as bare hex when it
@@ -91,7 +133,7 @@ enum ClaudeKeychain {
             default: return nil
             }
         }
-        guard !bytes.isEmpty, bytes.count % 2 == 0, bytes.allSatisfy({ nibble($0) != nil }) else { return output }
+        guard !bytes.isEmpty, bytes.count % 2 == 0, bytes.allSatisfy({ nibble($0) != nil }) else { return Data(bytes) }
         var decoded = Data(capacity: bytes.count / 2)
         var index = bytes.startIndex
         while index < bytes.endIndex {
@@ -101,21 +143,7 @@ enum ClaudeKeychain {
         return decoded
     }
 
-    static func write(_ credentials: ClaudeCredentials) throws {
-        let data = try JSONSerialization.data(withJSONObject: credentials.root)
-        // security's interactive stdin keeps secrets out of process arguments and
-        // shell history. Hex avoids its command parser's quoting rules for JSON.
-        let hex = data.map { String(format: "%02x", $0) }.joined()
-        let account = NSUserName().replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        _ = try run(["-i"], input: "add-generic-password -U -s \"\(service)\" -a \"\(account)\" -X \(hex)\n")
-        // security -i can exit successfully even if its command failed.
-        guard try read().accessToken == credentials.accessToken else {
-            throw UsageError.message("Could not save refreshed Claude login to Keychain.")
-        }
-    }
-
-    private static func run(_ arguments: [String], input: String? = nil) throws -> Data {
+    static func runSecurity(_ arguments: [String], input: String?) throws -> Data {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         process.arguments = arguments
@@ -232,8 +260,8 @@ final class ClaudeRefreshLock {
 /// Dependencies are injected for expiry/401/rotation tests; production never
 /// logs tokens or stores them anywhere outside Claude's existing Keychain item.
 struct ClaudeAuth {
-    var read: () throws -> ClaudeCredentials = ClaudeKeychain.read
-    var write: (ClaudeCredentials) throws -> Void = ClaudeKeychain.write
+    var read: () throws -> ClaudeCredentials = { try ClaudeKeychain.read() }
+    var write: (ClaudeCredentials) throws -> Void = { try ClaudeKeychain.write($0) }
     var lock: () throws -> ClaudeRefreshLock = { try ClaudeRefreshLock() }
     var send: (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }
     var now: () -> Date = Date.init

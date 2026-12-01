@@ -79,8 +79,96 @@ enum BugfixTests {
               fromHex == accented && (try? ClaudeCredentials(data: fromHex))?.accessToken == "tok-é")
         let plain = Data(#"{"claudeAiOauth":{"accessToken":"abc123"}}"#.utf8) + Data("\n".utf8)
         check("a plain-text credential is passed through unchanged",
-              ClaudeKeychain.password(fromSecurityOutput: plain) == plain
+              ClaudeKeychain.password(fromSecurityOutput: plain) == plain.dropLast()
               && (try? ClaudeCredentials(data: ClaudeKeychain.password(fromSecurityOutput: plain)))?.accessToken == "abc123")
+
+        // --- credentials longer than one `security -i` line round-trip exactly
+        //
+        // A model of /usr/bin/security, not the real Keychain: its interactive
+        // mode reads stdin with fgets into 4096 bytes, so a longer line is cut
+        // and each piece runs as its own command (exit status stays 0). find -w
+        // prints hex when the value has any non-printable or non-ASCII byte.
+        var keychain: [String: Data] = [:]
+        var stdinLines: [Int] = [], argvWrites = 0
+        func tokens(_ line: String) -> [String] {
+            var out: [String] = [], current = "", quoted = false, escaped = false, any = false
+            for c in line {
+                if escaped { current.append(c); escaped = false; continue }
+                if c == "\\" && quoted { escaped = true; continue }
+                if c == "\"" { quoted.toggle(); any = true; continue }
+                if (c == " " || c == "\n") && !quoted {
+                    if any || !current.isEmpty { out.append(current) }
+                    current = ""; any = false
+                } else { current.append(c) }
+            }
+            if any || !current.isEmpty { out.append(current) }
+            return out
+        }
+        func option(_ name: String, _ args: [String]) -> String? {
+            args.firstIndex(of: name).flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
+        }
+        func execute(_ args: [String]) throws -> Data {
+            switch args.first {
+            case "add-generic-password":
+                guard let service = option("-s", args), let hex = option("-X", args),
+                      hex.count % 2 == 0, hex.allSatisfy(\.isHexDigit) else { throw UsageError.message("bad command") }
+                var bytes = Data(), index = hex.startIndex
+                while index < hex.endIndex {
+                    let next = hex.index(index, offsetBy: 2)
+                    bytes.append(UInt8(hex[index..<next], radix: 16)!)
+                    index = next
+                }
+                keychain[service] = bytes
+                return Data()
+            case "find-generic-password":
+                guard let service = option("-s", args), let value = keychain[service] else {
+                    throw UsageError.message("not found")
+                }
+                let printable = value.allSatisfy { (0x20...0x7e).contains($0) }
+                return (printable ? value : Data(value.map { String(format: "%02x", $0) }.joined().utf8)) + Data("\n".utf8)
+            default: throw UsageError.message("unknown command")
+            }
+        }
+        let fakeSecurity: ClaudeKeychain.Runner = { args, input in
+            guard args == ["-i"] else { argvWrites += args.first == "add-generic-password" ? 1 : 0; return try execute(args) }
+            var pieces: [[UInt8]] = [[]]
+            for byte in (input ?? "").utf8 {
+                pieces[pieces.count - 1].append(byte)
+                if byte == 0x0A || pieces[pieces.count - 1].count == ClaudeKeychain.interactiveLineLimit {
+                    pieces.append([])
+                }
+            }
+            for piece in pieces where !piece.isEmpty {
+                stdinLines.append(piece.count)
+                _ = try? execute(tokens(String(decoding: piece, as: UTF8.self)))
+            }
+            return Data()
+        }
+        let service = "cau-selftest-\(UUID().uuidString)"
+        let mcp = (0..<40).map { ["server-\($0)": ["accessToken": String(repeating: "m", count: 150), "name": "café-\($0)"]] }
+        let large = try! ClaudeCredentials(data: JSONSerialization.data(withJSONObject: [
+            "claudeAiOauth": ["accessToken": "tok-large", "refreshToken": "ref-large"], "mcpOAuth": mcp
+        ]))
+        let largeBytes = try! JSONSerialization.data(withJSONObject: large.root)
+        do {
+            try ClaudeKeychain.write(large, service: service, run: fakeSecurity)
+            let back = try ClaudeKeychain.readData(service: service, run: fakeSecurity)
+            check("a credential over 5 KB is saved and read back byte-exact",
+                  largeBytes.count > 5000 && back == largeBytes,
+                  "\(largeBytes.count) bytes, stored \(keychain[service]?.count ?? 0)")
+        } catch {
+            check("a credential over 5 KB is saved and read back byte-exact", false,
+                  "\(largeBytes.count) bytes: \((error as? UsageError)?.text ?? "\(error)")")
+        }
+        check("no stdin line sent to security -i reaches its 4095-byte limit",
+              stdinLines.allSatisfy { $0 < ClaudeKeychain.interactiveLineLimit }, "lines \(stdinLines)")
+        let small = try! ClaudeCredentials(data: Data(#"{"claudeAiOauth":{"accessToken":"tok-small","refreshToken":"r"}}"#.utf8))
+        argvWrites = 0
+        do {
+            try ClaudeKeychain.write(small, service: service, run: fakeSecurity)
+            check("a credential that fits one line still stays out of process arguments",
+                  try argvWrites == 0 && ClaudeKeychain.read(service: service, run: fakeSecurity).accessToken == "tok-small")
+        } catch { check("a credential that fits one line still stays out of process arguments", false, "\(error)") }
 
         return failures
     }
