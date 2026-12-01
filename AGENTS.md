@@ -54,5 +54,4 @@ tooling commit):
 - The repo is public: never commit credentials, tokens, personal notes or
   downloaded models.
 - The history of these conventions, and the gotchas behind them, is in
-  `~/Developer/apps/HANDOFF.md` (the retired mirror, now a private archive).
-  Read it there; do not edit or sync that folder.
+  `~/Developer/HANDOFF.md` (local to this Mac, shared by all the apps).
